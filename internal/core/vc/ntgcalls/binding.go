@@ -76,61 +76,68 @@ func goPromiseTrampoline(userData unsafe.Pointer) {
 // project's assumption is built on.
 const callTimeout = 10 * time.Second
 
+// asyncResult is everything NTgCalls may write to while finishing a call. It
+// must live in C memory, never in Go variables: after a timeout the engine's
+// worker thread can still finish the call and write here, by which point Go
+// could have reused the memory for something else.
+type asyncResult struct {
+	errCode C.int
+	errMsg  *C.char
+	params  *C.char   // ntg_create's join parameters
+	millis  C.int64_t // ntg_time's position
+}
+
 // call runs a single ntg_* async operation synchronously from Go's
-// perspective: it registers a waiter keyed by a fresh token, invokes fn with
-// that token plus error-output pointers, then waits for either the C
-// trampoline to fire (translating NTgCalls' errorCode/errorMessage into a
-// Go error — this carries the real, descriptive message) or callTimeout to
-// elapse, in which case it falls back to fn's own synchronous return value
-// (still better than hanging forever, even without a descriptive message).
-func call(fn func(userData unsafe.Pointer, errCode *C.int, errMsg **C.char) C.int) error {
-	// A small heap-allocated byte serves as a unique, stable pointer identity
-	// to key the pending map by — cgo forbids passing Go pointers that
-	// contain other Go pointers to C, so this must not be a pointer to a
-	// struct containing Go-managed memory; a lone byte is safe. Not freed
-	// synchronously: if the timeout path below fires first, the promise may
-	// still arrive later and dereference this token as the map key (a stale
-	// but harmless lookup once we've already deleted the pending entry).
-	token := C.malloc(1)
+// perspective: it registers a waiter keyed by a fresh asyncResult, invokes fn
+// with that result, then waits for either the C trampoline to fire
+// (translating NTgCalls' errorCode/errorMessage into a Go error — this
+// carries the real, descriptive message) or callTimeout to elapse, in which
+// case it falls back to fn's own synchronous return value (still better than
+// hanging forever, even without a descriptive message).
+func call(fn func(r *asyncResult) C.int) (asyncResult, error) {
+	// calloc, not malloc: cgo requires C memory to be zeroed before Go stores
+	// pointers in it. The address doubles as the key of the pending map.
+	token := C.calloc(1, C.size_t(unsafe.Sizeof(asyncResult{})))
+	r := (*asyncResult)(token)
 
 	ch := make(chan struct{})
 	pendingMu.Lock()
 	pending[token] = ch
 	pendingMu.Unlock()
 
-	var errCode C.int
-	var errMsg *C.char
-
-	rc := fn(token, &errCode, &errMsg)
+	rc := fn(r)
 
 	select {
 	case <-ch:
 		pendingMu.Lock()
 		delete(pending, token)
 		pendingMu.Unlock()
+		res := *r
 		C.free(token)
 
-		if errCode < 0 {
+		if res.errCode < 0 {
 			msg := ""
-			if errMsg != nil {
-				msg = C.GoString(errMsg)
-				C.free(unsafe.Pointer(errMsg))
+			if res.errMsg != nil {
+				msg = C.GoString(res.errMsg)
+				C.free(unsafe.Pointer(res.errMsg))
 			}
 			if msg == "" {
-				msg = fmt.Sprintf("error code: %d", int(errCode))
+				msg = fmt.Sprintf("error code: %d", int(res.errCode))
 			}
-			return fmt.Errorf("ntgcalls: %s", msg)
+			return asyncResult{}, fmt.Errorf("ntgcalls: %s", msg)
 		}
-		return nil
+		return res, nil
 
 	case <-time.After(callTimeout):
+		// token is deliberately not freed: the promise may still arrive and
+		// write to it. Losing a few bytes per timeout is the safe choice.
 		pendingMu.Lock()
 		delete(pending, token)
 		pendingMu.Unlock()
 		if rc < 0 {
-			return fmt.Errorf("ntgcalls: call rejected synchronously (code %d), no promise callback within %s", int(rc), callTimeout)
+			return asyncResult{}, fmt.Errorf("ntgcalls: call rejected synchronously (code %d), no promise callback within %s", int(rc), callTimeout)
 		}
-		return fmt.Errorf("ntgcalls: promise did not fire within %s", callTimeout)
+		return asyncResult{}, fmt.Errorf("ntgcalls: promise did not fire within %s", callTimeout)
 	}
 }
 
@@ -157,11 +164,11 @@ func registerConnectionChangeCallback(ptr C.uintptr_t) C.int {
 // #include — which caused "undefined: make_async" from client.go despite
 // the header being correctly included. A plain Go function has no such
 // per-file boundary, so it's the safe way to share this across the package.
-func makeAsync(userData unsafe.Pointer, errCode *C.int, errMsg **C.char) C.ntg_async_struct {
+func makeAsync(r *asyncResult) C.ntg_async_struct {
 	return C.ntg_async_struct{
-		userData:     userData,
-		errorCode:    errCode,
-		errorMessage: errMsg,
+		userData:     unsafe.Pointer(r),
+		errorCode:    &r.errCode,
+		errorMessage: &r.errMsg,
 		promise:      C.ntg_async_callback(C.goPromiseTrampoline),
 	}
 }

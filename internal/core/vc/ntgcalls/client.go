@@ -140,15 +140,14 @@ func (c *Client) OnConnectionChange(cb func(chatID int64, state ConnectionState)
 // The returned JSON string must be sent to Telegram's phone.joinGroupCall
 // RPC (via gogram) — NTgCalls does not talk to Telegram itself.
 func (c *Client) CreateCall(chatID int64) (string, error) {
-	var buf *C.char
-	err := call(func(userData unsafe.Pointer, errCode *C.int, errMsg **C.char) C.int {
-		return C.ntg_create(c.ptr, C.int64_t(chatID), &buf, makeAsync(userData, errCode, errMsg))
+	res, err := call(func(r *asyncResult) C.int {
+		return C.ntg_create(c.ptr, C.int64_t(chatID), &r.params, makeAsync(r))
 	})
 	if err != nil {
 		return "", err
 	}
-	defer C.free(unsafe.Pointer(buf))
-	return C.GoString(buf), nil
+	defer C.free(unsafe.Pointer(res.params))
+	return C.GoString(res.params), nil
 }
 
 // Connect finishes joining chatID's call using params obtained from
@@ -157,9 +156,10 @@ func (c *Client) Connect(chatID int64, params string) error {
 	cParams := C.CString(params)
 	defer C.free(unsafe.Pointer(cParams))
 
-	return call(func(userData unsafe.Pointer, errCode *C.int, errMsg **C.char) C.int {
-		return C.ntg_connect(c.ptr, C.int64_t(chatID), cParams, C.bool(false), makeAsync(userData, errCode, errMsg))
+	_, err := call(func(r *asyncResult) C.int {
+		return C.ntg_connect(c.ptr, C.int64_t(chatID), cParams, C.bool(false), makeAsync(r))
 	})
+	return err
 }
 
 // buildFFmpegShellCommand constructs the exact ffmpeg invocation NTgCalls'
@@ -194,17 +194,12 @@ func buildFFmpegShellCommand(source string) string {
 // OS subprocess via NTG_SHELL and reading its raw PCM stdout — see
 // buildFFmpegShellCommand's comment for why, not NTG_FFMPEG directly.
 func (c *Client) SetStreamSources(chatID int64, source string) error {
-	// Deliberately NOT freed: ntg_set_stream_sources is async and the header
-	// alone doesn't reveal whether the native engine copies `input` before
-	// or after the completion promise fires (it's plausibly held for the
-	// life of the spawned ffmpeg process, not just the call). Freeing this
-	// eagerly risks a use-after-free deep in the native engine that would
-	// surface as a hard-to-diagnose mid-playback crash; a small per-call
-	// leak (one string per song) is the much safer failure mode until this
-	// is verified against real behavior. Revisit once this can be tested
-	// against a real build — if the native lib is confirmed to copy input
-	// synchronously, this can switch back to a normal defer C.free.
+	// Safe to free on return: NTgCalls v2.2.5 copies input into a std::string
+	// on this thread, before ntg_set_stream_sources returns
+	// (parseAudioDescription in src/bindings/ntgcalls.cpp). Check that again
+	// when changing the NTgCalls version.
 	cInput := C.CString(buildFFmpegShellCommand(source))
+	defer C.free(unsafe.Pointer(cInput))
 
 	audio := C.ntg_audio_description_struct{
 		mediaSource:  C.NTG_SHELL,
@@ -217,38 +212,41 @@ func (c *Client) SetStreamSources(chatID int64, source string) error {
 		microphone: &audio,
 	}
 
-	return call(func(userData unsafe.Pointer, errCode *C.int, errMsg **C.char) C.int {
-		return C.ntg_set_stream_sources(c.ptr, C.int64_t(chatID), C.NTG_STREAM_CAPTURE, desc, makeAsync(userData, errCode, errMsg))
+	_, err := call(func(r *asyncResult) C.int {
+		return C.ntg_set_stream_sources(c.ptr, C.int64_t(chatID), C.NTG_STREAM_CAPTURE, desc, makeAsync(r))
 	})
+	return err
 }
 
 func (c *Client) Pause(chatID int64) error {
-	return call(func(userData unsafe.Pointer, errCode *C.int, errMsg **C.char) C.int {
-		return C.ntg_pause(c.ptr, C.int64_t(chatID), makeAsync(userData, errCode, errMsg))
+	_, err := call(func(r *asyncResult) C.int {
+		return C.ntg_pause(c.ptr, C.int64_t(chatID), makeAsync(r))
 	})
+	return err
 }
 
 func (c *Client) Resume(chatID int64) error {
-	return call(func(userData unsafe.Pointer, errCode *C.int, errMsg **C.char) C.int {
-		return C.ntg_resume(c.ptr, C.int64_t(chatID), makeAsync(userData, errCode, errMsg))
+	_, err := call(func(r *asyncResult) C.int {
+		return C.ntg_resume(c.ptr, C.int64_t(chatID), makeAsync(r))
 	})
+	return err
 }
 
 func (c *Client) Stop(chatID int64) error {
-	return call(func(userData unsafe.Pointer, errCode *C.int, errMsg **C.char) C.int {
-		return C.ntg_stop(c.ptr, C.int64_t(chatID), makeAsync(userData, errCode, errMsg))
+	_, err := call(func(r *asyncResult) C.int {
+		return C.ntg_stop(c.ptr, C.int64_t(chatID), makeAsync(r))
 	})
+	return err
 }
 
 // Time returns how long chatID's stream has actually been playing, in
 // milliseconds — the primitive the buffering-confirmation poll uses.
 func (c *Client) Time(chatID int64) (int64, error) {
-	var ms C.int64_t
-	err := call(func(userData unsafe.Pointer, errCode *C.int, errMsg **C.char) C.int {
-		return C.ntg_time(c.ptr, C.int64_t(chatID), C.NTG_STREAM_CAPTURE, &ms, makeAsync(userData, errCode, errMsg))
+	res, err := call(func(r *asyncResult) C.int {
+		return C.ntg_time(c.ptr, C.int64_t(chatID), C.NTG_STREAM_CAPTURE, &r.millis, makeAsync(r))
 	})
 	if err != nil {
 		return 0, err
 	}
-	return int64(ms), nil
+	return int64(res.millis), nil
 }
